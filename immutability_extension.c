@@ -34,44 +34,25 @@ Datum fn_stmt(PG_FUNCTION_ARGS)
     if (!CALLED_AS_TRIGGER(fcinfo))
         elog(ERROR, "Not called by trigger");
 
-
-    elog(LOG, "1");
     trigdata = (TriggerData *) fcinfo->context;
-    elog(LOG, "2");
     rel = trigdata->tg_relation;
-    elog(LOG, "3");
     table_oid = RelationGetRelid(rel);
-    elog(LOG, "4");
     uint8_t hash[PG_SHA256_DIGEST_LENGTH];
-    elog(LOG, "5");
     hash_table(hash, table_oid);
-    elog(LOG, "6");
     if (!check_table(hash))
         PG_RETURN_VOID();
-    elog(LOG, "7");
     char hash_oid_table[PG_SHA256_DIGEST_LENGTH * 2 + 1];
     hash_to_hex(hash, hash_oid_table);
-    elog(LOG, "8");
 
     HeapTuple tuple = trigdata->tg_trigtuple;
     TupleDesc desc = trigdata->tg_relation->rd_att;
-    elog(LOG, "9");
     Datum *values = palloc(desc->natts * sizeof(Datum));
     bool *nulls = palloc(desc->natts * sizeof(bool));
-    elog(LOG, "10");
     SegmentWriter *sw = palloc0(sizeof(SegmentWriter));
     sw -> sw = palloc0(sizeof(info_segment));
     segment_open(sw, hash_oid_table);
-    elog(LOG, "11");
-    elog(LOG, "tuple = %p", tuple);
-    elog(LOG, "HeapTupleIsValid = %d", HeapTupleIsValid(tuple));
-    elog(LOG, "desc = %p", desc);
-    elog(LOG, "desc->natts = %d", desc->natts);
-    elog(LOG, "tuple->t_len = %u", tuple->t_len);
     row_insert(hash_oid_table, sw, desc, tuple, values, nulls);
-    elog(LOG, "12");
     segment_close(sw);
-    elog(LOG, "13");
     pfree(sw -> sw);
     pfree(sw);
     PG_RETURN_VOID();

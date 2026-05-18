@@ -13,7 +13,7 @@
 #define TABLE_DIR "tables"
 #define NAME_FILE_LIST_TABLE "tablesList.bin"
 #define TEST "/home/yelniko"
-#define MAX_SIZE 50 // update
+#define MAX_SIZE (2 * 1024 * 1024)
 
 static int dir_exists(const char *path)
 {
@@ -108,25 +108,16 @@ void segment_write_row(SegmentWriter *sw, char *table_name, const uint8 *row, ui
 {
     if (sw -> sw -> current_size + row_len + sizeof(row_len) >= MAX_SIZE)
     {
-        elog(LOG, "1");
         fclose(sw -> row);
         fclose(sw -> hash);
-        elog(LOG, "2");
         sw -> sw -> segment_id = sw -> sw -> segment_id + 1;
-        elog(LOG, "3");
         rebuild_merkle(sw -> sw -> path_dir);
-        elog(LOG, "4");
         char path[MAXPGPATH];
         snprintf(path, MAXPGPATH, "%s/meta.bin", sw -> sw -> path_dir);
-        elog(LOG, "5");
         FILE *f = fopen(path, "w");
-        elog(LOG, "6");
         fwrite(sw -> sw, sizeof(info_segment), 1, f);
-        elog(LOG, "7");
         fclose(f);
-        elog(LOG, "8");
         segment_open(sw, table_name);
-        elog(LOG, "9");
     }
 
     fwrite(&row_len, sizeof(uint32), 1, sw -> row);
