@@ -1,0 +1,4 @@
+comment = 'My curses work'
+default_version = '1.0'
+module_pathname = '$libdir/immutability_extension'
+relocatable = true
