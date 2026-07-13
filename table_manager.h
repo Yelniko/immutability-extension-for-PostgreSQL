@@ -1,7 +1,7 @@
 #ifndef CURSES_TABLE_MANAGER_H
 #define CURSES_TABLE_MANAGER_H
-#include "postgres.h"
 #include "common_types.h"
+#include "postgres.h"
 #include "table_manager.h"
 #include "utils/rel.h"
 #include "utils/lsyscache.h"

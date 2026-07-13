@@ -164,6 +164,7 @@ static bool calculation_final_hash()
         {
             SPI_finish();
             elog(WARNING, "A change has been detected in the table list");
+            // написать функцию востановления
             return false;
         }
         memcpy(new_hash, hash, PG_SHA256_DIGEST_LENGTH);

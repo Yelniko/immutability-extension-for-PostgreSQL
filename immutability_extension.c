@@ -8,7 +8,6 @@
 #include "catalog/namespace.h"
 #include "utils/regproc.h"
 #include "executor/spi.h"
-#include "utils/hsearch.h"
 #include "crypto_key.h"
 #include "table_manager.h"
 #include "files_operation.h"
@@ -34,13 +33,16 @@ Datum fn_stmt(PG_FUNCTION_ARGS)
     if (!CALLED_AS_TRIGGER(fcinfo))
         elog(ERROR, "Not called by trigger");
 
+
     trigdata = (TriggerData *) fcinfo->context;
     rel = trigdata->tg_relation;
     table_oid = RelationGetRelid(rel);
     uint8_t hash[PG_SHA256_DIGEST_LENGTH];
     hash_table(hash, table_oid);
+
     if (!check_table(hash))
         PG_RETURN_VOID();
+
     char hash_oid_table[PG_SHA256_DIGEST_LENGTH * 2 + 1];
     hash_to_hex(hash, hash_oid_table);
 

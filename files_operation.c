@@ -13,7 +13,7 @@
 #define TABLE_DIR "tables"
 #define NAME_FILE_LIST_TABLE "tablesList.bin"
 #define TEST "/home/yelniko"
-#define MAX_SIZE (2 * 1024 * 1024)
+#define MAX_SIZE 50 // update
 
 static int dir_exists(const char *path)
 {
@@ -224,7 +224,7 @@ static void save_merkle_root(const char *dir, merkle_root *r)
 void rebuild_merkle(const char *table_dir)
 {
     char hash_dir[1024];
-    snprintf(hash_dir, sizeof(hash_dir), "%s/hashes", table_dir);
+    snprintf(hash_dir, sizeof(hash_dir), "%s/segments_hash", table_dir);
     merkle_root r = build_merkle_tree(hash_dir);
     save_merkle_root(table_dir, &r);
 }
