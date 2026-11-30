@@ -1,0 +1,9 @@
+.git
+.idea
+.test-runtime
+**/__pycache__
+**/*.pyc
+**/*.o
+**/*.so
+sql/built
+tests

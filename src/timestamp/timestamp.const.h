@@ -1,0 +1,7 @@
+#ifndef IMMUTABILITY_EXTENSION_TIMESTAMP_CONST_H
+#define IMMUTABILITY_EXTENSION_TIMESTAMP_CONST_H
+
+#define TSA_URL "https://freetsa.org/tsr"
+#define MAX_RESPONSE_SIZE (1024 * 1024)
+
+#endif

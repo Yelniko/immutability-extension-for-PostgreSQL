@@ -4,7 +4,6 @@
 #include "postgres.h"
 #include "common/sha2.h"
 
-
 typedef struct
 {
     uint64 current_size;

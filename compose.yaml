@@ -1,0 +1,31 @@
+services:
+  db:
+    image: immutability-postgres:19.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+      pull: true
+    environment:
+      POSTGRES_DB: imex
+      POSTGRES_USER: imex
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=immutability_extension
+      - -c
+      - immutability_extension.verifier_database=imex
+      - -c
+      - max_worker_processes=64
+    ports:
+      - 127.0.0.1:5433:5432
+    volumes:
+      - pg19_data:/var/lib/postgresql
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U imex -d imex"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  pg19_data:
