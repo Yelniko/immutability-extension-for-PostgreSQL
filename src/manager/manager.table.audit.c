@@ -26,6 +26,7 @@
 #include <integrity.h>
 #include <manager/table.audit.h>
 #include <manager/verification.policy.h>
+#include <timestamp/timestamp.h>
 
 #define AUDIT_SLOTS 16384
 #define AUDIT_LOCK_NAMESPACE 0x494d4100
@@ -66,7 +67,7 @@ typedef struct
 } AuditSchedule;
 
 static AuditShared *shared = nullptr;
-static const char *kind_names[] = {"data", "closed", "sparse"};
+static const char *kind_names[] = {"data", "closed", "sparse", "anchor"};
 
 bool imex_audit_enabled()
 {
@@ -76,6 +77,8 @@ bool imex_audit_enabled()
 PG_FUNCTION_INFO_V1(imex_request_data_audit);
 PG_FUNCTION_INFO_V1(imex_request_closed_audit);
 PG_FUNCTION_INFO_V1(imex_request_sparse_audit);
+PG_FUNCTION_INFO_V1(imex_verify_open_segment);
+PG_FUNCTION_INFO_V1(imex_anchor_open_segment);
 
 static void audit_shmem_request(void *argument)
 {
@@ -213,7 +216,7 @@ void imex_ensure_table_audit_state(Oid table_oid)
     if (!state_available()) return;
     if (SPI_connect() != SPI_OK_CONNECT) elog(ERROR, "Cannot connect audit state to SPI");
     if (SPI_execute_with_args("INSERT INTO immutability_extension.table_audit_state(table_oid, kind) "
-                              "SELECT $1, k FROM (VALUES ('data'), ('closed'), ('sparse')) v(k) "
+                              "SELECT $1, k FROM (VALUES ('data'), ('closed'), ('sparse'), ('anchor')) v(k) "
                               "ON CONFLICT DO NOTHING", 1, (Oid[]){OIDOID},
                               (Datum[]){ObjectIdGetDatum(table_oid)}, nullptr, false, 0) != SPI_OK_INSERT)
         elog(ERROR, "Cannot initialize table audit state");
@@ -244,6 +247,40 @@ static Datum request_audit(FunctionCallInfo fcinfo, ImexAuditKind kind)
 Datum imex_request_data_audit(PG_FUNCTION_ARGS) { return request_audit(fcinfo, IMEX_AUDIT_DATA); }
 Datum imex_request_closed_audit(PG_FUNCTION_ARGS) { return request_audit(fcinfo, IMEX_AUDIT_CLOSED); }
 Datum imex_request_sparse_audit(PG_FUNCTION_ARGS) { return request_audit(fcinfo, IMEX_AUDIT_SPARSE); }
+
+static Datum open_segment_operation(FunctionCallInfo fcinfo, bool anchor)
+{
+    if (!superuser())
+        ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE), errmsg("Only a superuser can inspect or anchor protected segments")));
+    Oid table = imex_archival_root(PG_GETARG_OID(0));
+    if (!OidIsValid(table))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("Table is not registered for archival")));
+    uint8 hash[PG_SHA256_DIGEST_LENGTH];
+    HashElement element = {&table, sizeof(table)};
+    if (!hash256(hash, &element, 1)) elog(ERROR, "Cannot hash active segment table");
+    uint64 checked = 0;
+    bool volatile complete = false;
+    MemoryContext context = CurrentMemoryContext;
+    imex_internal_access_begin();
+    PG_TRY();
+    {
+        complete = anchor ? anchor_open_table_segment(hash, nullptr, true, &checked) :
+                            verify_open_table_segment(hash, nullptr, &checked);
+    }
+    PG_CATCH();
+    {
+        imex_internal_access_end();
+        imex_rethrow_integrity_error(context);
+    }
+    PG_END_TRY();
+    imex_internal_access_end();
+    if (!complete)
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_IN_USE), errmsg("Open segment is busy; retry verification")));
+    PG_RETURN_INT64(checked);
+}
+
+Datum imex_verify_open_segment(PG_FUNCTION_ARGS) { return open_segment_operation(fcinfo, false); }
+Datum imex_anchor_open_segment(PG_FUNCTION_ARGS) { return open_segment_operation(fcinfo, true); }
 
 static void discover_tables()
 {
@@ -294,7 +331,9 @@ void imex_dispatch_table_audits(bool cpu_known, double cpu_percent)
         bool null;
         schedules[i].table = DatumGetObjectId(SPI_getbinval(row, desc, 1, &null));
         char *kind = SPI_getvalue(row, desc, 2);
-        schedules[i].kind = !strcmp(kind, "data") ? 0 : !strcmp(kind, "closed") ? 1 : 2;
+        schedules[i].kind = !strcmp(kind, "data") ? IMEX_AUDIT_DATA :
+            !strcmp(kind, "closed") ? IMEX_AUDIT_CLOSED :
+            !strcmp(kind, "sparse") ? IMEX_AUDIT_SPARSE : IMEX_AUDIT_ANCHOR;
         schedules[i].baseline = DatumGetTimestampTz(SPI_getbinval(row, desc, 3, &null));
         schedules[i].pending = DatumGetBool(SPI_getbinval(row, desc, 4, &null));
         schedules[i].running = DatumGetBool(SPI_getbinval(row, desc, 5, &null));
@@ -329,6 +368,8 @@ void imex_dispatch_table_audits(bool cpu_known, double cpu_percent)
         bool due;
         if (s->kind == IMEX_AUDIT_DATA)
             due = s->pending || s->requests >= 1000 || now - s->baseline >= INT64CONST(86400000000);
+        else if (s->kind == IMEX_AUDIT_ANCHOR)
+            due = s->pending || imex_anchor_day() > s->baseline / USECS_PER_DAY;
         else
             due = s->manual || imex_verification_due(now, s->baseline, cpu_known, cpu_percent) != IMEX_VERIFY_WAIT;
         if (!due) continue;
@@ -367,7 +408,7 @@ void imex_lock_recovery_audits(List *tables)
 {
     ListCell *cell;
     foreach(cell, tables)
-        for (int kind = IMEX_AUDIT_DATA; kind <= IMEX_AUDIT_SPARSE; kind++)
+        for (int kind = IMEX_AUDIT_DATA; kind <= IMEX_AUDIT_ANCHOR; kind++)
             DirectFunctionCall2(pg_advisory_lock_int4,
                 Int32GetDatum(AUDIT_LOCK_NAMESPACE + kind), ObjectIdGetDatum(lfirst_oid(cell)));
 
@@ -398,7 +439,7 @@ PGDLLEXPORT void immutability_table_audit_main(Datum argument)
     (void) argument;
     AuditJob job;
     memcpy(&job, MyBgworkerEntry->bgw_extra, sizeof(job));
-    if (job.kind < 0 || job.kind > IMEX_AUDIT_SPARSE) elog(FATAL, "Invalid audit kind");
+    if (job.kind < 0 || job.kind > IMEX_AUDIT_ANCHOR) elog(FATAL, "Invalid audit kind");
     pqsignal(SIGTERM, die);
     BackgroundWorkerUnblockSignals();
     BackgroundWorkerInitializeConnectionByOid(job.database, job.user, 0);
@@ -443,7 +484,8 @@ PGDLLEXPORT void immutability_table_audit_main(Datum argument)
                 {
                     if (job.kind == IMEX_AUDIT_DATA) complete = imex_verify_table_data(job.table, &checked);
                     else if (job.kind == IMEX_AUDIT_CLOSED) complete = verify_closed_table_trees(hash, nullptr, &checked);
-                    else complete = verify_sparse_table_tree(hash, nullptr, &checked);
+                    else if (job.kind == IMEX_AUDIT_SPARSE) complete = verify_sparse_table_tree(hash, nullptr, &checked);
+                    else complete = anchor_open_table_segment(hash, nullptr, false, &checked);
                 }
                 finish_audit(&job, complete, checked, nullptr);
                 if (complete && job.kind == IMEX_AUDIT_DATA) prepare_counter_completion(job.table);

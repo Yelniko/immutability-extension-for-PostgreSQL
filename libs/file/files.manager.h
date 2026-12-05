@@ -37,6 +37,8 @@ void append_table_sparse_root(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH],
     const uint8_t ordinary_root[PG_SHA256_DIGEST_LENGTH], const TsaBuffer *response, uint8_t *updated_root);
 bool verify_closed_table_trees(const uint8_t *table_hash, const char *ca_file, uint64 *checked);
 bool verify_sparse_table_tree(const uint8_t *table_hash, const char *ca_file, uint64 *checked);
+bool anchor_open_table_segment(const uint8_t *table_hash, const char *ca_file, bool bootstrap, uint64 *checked);
+bool verify_open_table_segment(const uint8_t *table_hash, const char *ca_file, uint64 *checked);
 bool capture_table_archive(const uint8_t *table_hash, TableArchiveView *view);
 void release_table_archive_locks(TableArchiveView *view);
 bool lock_table_archive_tail(TableArchiveView *view);

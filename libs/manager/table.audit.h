@@ -8,7 +8,8 @@ typedef enum
 {
     IMEX_AUDIT_DATA = 0,
     IMEX_AUDIT_CLOSED,
-    IMEX_AUDIT_SPARSE
+    IMEX_AUDIT_SPARSE,
+    IMEX_AUDIT_ANCHOR
 } ImexAuditKind;
 
 typedef struct

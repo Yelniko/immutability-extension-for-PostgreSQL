@@ -27,6 +27,7 @@ OBJS = src/core/main.o\
 
 SQL_PARTS = sql/tables.sql sql/functions.sql sql/verification.sql sql/audit.sql
 SQL_PARTS += sql/recovery.sql sql/keys.sql sql/recovery.global.sql
+SQL_PARTS += sql/open.anchors.sql
 DATA_built = sql/built/immutability_extension--2.0.sql
 
 PG_CONFIG ?= pg_config
