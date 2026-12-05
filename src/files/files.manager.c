@@ -33,11 +33,28 @@ typedef struct
     char timestamp_path[MAXPGPATH];
     TsaBuffer response;
     uint64 previous_data_size;
+    uint64 previous_timestamp_size;
     bool new_data_file;
     bool new_timestamp_file;
     bool data_write_started;
     bool meta_replaced;
 } TableRecordState;
+
+typedef struct
+{
+    uint64 start;
+    uint64 timestamp_end;
+    uint64 anchors;
+    uint32 leaves;
+    int64_t day;
+    uint8 previous[PG_SHA256_DIGEST_LENGTH];
+} SegmentAnchors;
+
+static int audit_try_lock(const char *directory, const char *name);
+static SegmentAnchors verify_segment_anchors(TableRecordState *state, uint64 segment,
+    uint64 data_size, uint64 timestamp_size, const char *ca_file);
+static void check_anchor_day(const SegmentAnchors *anchors, int64_t today);
+static void finalize_table_segments_internal(const uint8_t *table_hash, const char *ca_file, bool bootstrap);
 
 static bool make_path(char path[MAXPGPATH], const char *relative_path)
 {
@@ -710,7 +727,7 @@ static void publish_segment_job(TableRecordState *state, const TableSegmentJob *
     sync_storage_directory(state, NAME_DIR_TREE);
 }
 
-uint64 close_table_segment(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH])
+static uint64 close_table_segment_internal(const uint8_t *table_hash, bool bootstrap)
 {
     TableRecordState *state = new_record_state(table_hash);
     uint64 detached = 0;
@@ -718,7 +735,7 @@ uint64 close_table_segment(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH])
     {
 
         state->rotation_lock_fd = lock_named_table_file(state, NAME_FILE_ROTATION_LOCK);
-        finalize_table_segments(table_hash, nullptr);
+        finalize_table_segments_internal(table_hash, nullptr, bootstrap);
         lock_table_storage(state, LOCK_EX);
         TableStorageMeta meta = {0};
         if (read_storage_meta(state, &meta) && segment_leaf_limit_reached(&meta))
@@ -749,6 +766,9 @@ uint64 close_table_segment(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH])
                 data_info.st_size > (off_t)(meta.data_size + 1 + sizeof(uint32) + 2 * sizeof(uint64) + PG_SHA256_DIGEST_LENGTH) ||
                 (!queued && data_info.st_size != (off_t)meta.data_size))
                 ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Segment sizes differ from rotation metadata")));
+            SegmentAnchors anchors = verify_segment_anchors(state, meta.data_file_id,
+                meta.data_size, meta.timestamp_size, nullptr);
+            if (!bootstrap || anchors.anchors) check_anchor_day(&anchors, imex_anchor_day());
             if (fsync(state->data_fd) != 0 || fsync(state->timestamp_fd) != 0)
                 ereport(ERROR, (errcode_for_file_access(), errmsg("Cannot flush segment files before rotation: %m")));
             if (!queued)
@@ -787,6 +807,11 @@ uint64 close_table_segment(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH])
     PG_END_TRY();
     close_record_state(state);
     return detached;
+}
+
+uint64 close_table_segment(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH])
+{
+    return close_table_segment_internal(table_hash, false);
 }
 
 bool table_segment_is_finalized(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH], uint64 segment_id)
@@ -1228,7 +1253,7 @@ static void segment_closing_imprint(TableRecordState *state, const uint8_t *tabl
 }
 
 static void seal_table_segment(TableRecordState *state, const uint8_t *table_hash,
-                               TableSegmentJob *job, const char *ca_file)
+                               TableSegmentJob *job, const char *ca_file, bool bootstrap)
 {
     segment_file_path(state->data_path, state, NAME_DIR_DATA, job->data_file_id);
     segment_file_path(state->timestamp_path, state, NAME_DIR_TIMESTAMP, job->timestamp_file_id);
@@ -1251,6 +1276,9 @@ static void seal_table_segment(TableRecordState *state, const uint8_t *table_has
     segment_closing_imprint(state, table_hash, job, imprint);
     if (job->stage == TABLE_SEGMENT_QUEUED)
     {
+        SegmentAnchors anchors = verify_segment_anchors(state, job->data_file_id,
+            job->data_size, job->timestamp_size, ca_file);
+        if (!bootstrap || anchors.anchors) check_anchor_day(&anchors, imex_anchor_day());
         if (data_info.st_size != (off_t)job->data_size)
             ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Unstamped segment contains an unexpected tail")));
         state->response = requestRFC3161(imprint);
@@ -1340,8 +1368,255 @@ static uint64 timestamp_der_size(int fd, uint64 offset, uint64 file_size)
     return header_size + length;
 }
 
-static MerkleTree calculate_closed_segment_tree(TableRecordState *state, const TableSegmentJob *job)
+static void daily_anchor_imprint(TableRecordState *state, uint64 segment, int64_t day,
+                                 uint64 start, uint64 end, uint64 timestamp_offset,
+                                 const uint8 *previous, uint8 *imprint)
 {
+    uint8 digest[PG_SHA256_DIGEST_LENGTH];
+    if (start > end)
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Invalid daily anchor coverage")));
+    hash_storage_range(state->data_fd, start, end - start, digest);
+    HashElement manifest[] = {
+        {"IMEXDAY1", 8}, {state->table_hash, PG_SHA256_DIGEST_LENGTH},
+        {&segment, sizeof(segment)}, {&day, sizeof(day)},
+        {&start, sizeof(start)}, {&end, sizeof(end)},
+        {&timestamp_offset, sizeof(timestamp_offset)},
+        {previous, PG_SHA256_DIGEST_LENGTH}, {digest, sizeof(digest)}
+    };
+    if (!hash256(imprint, manifest, lengthof(manifest)))
+        elog(ERROR, "Cannot hash daily segment anchor");
+}
+
+static SegmentAnchors verify_segment_anchors(TableRecordState *state, uint64 segment,
+                                              uint64 data_size, uint64 timestamp_size,
+                                              const char *ca_file)
+{
+    SegmentAnchors result = {0};
+    uint64 position = 0;
+    while (position < data_size)
+    {
+        CHECK_FOR_INTERRUPTS();
+        uint64 record_start = position;
+        uint8 kind, stored[PG_SHA256_DIGEST_LENGTH], calculated[PG_SHA256_DIGEST_LENGTH];
+        uint32 size;
+        if (data_size - position < 5 + sizeof(stored))
+            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Truncated active segment frame")));
+        read_storage_at(state->data_fd, position, &kind, 1);
+        read_storage_at(state->data_fd, position + 1, &size, 4);
+        position += 5;
+        if (size > data_size - position - sizeof(stored))
+            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Truncated active segment payload")));
+        read_storage_at(state->data_fd, position + size, stored, sizeof(stored));
+        if (result.leaves == 0 && kind != TABLE_RECORD_TIMESTAMP)
+            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Active segment has no opening timestamp")));
+        if (kind == TABLE_RECORD_TIMESTAMP && size == sizeof(uint64))
+        {
+            uint64 offset;
+            read_storage_at(state->data_fd, position, &offset, sizeof(offset));
+            if (offset != result.timestamp_end)
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Daily timestamp sequence has a gap")));
+            uint64 length = timestamp_der_size(state->timestamp_fd, offset, timestamp_size);
+            if (length > MaxAllocSize)
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Daily timestamp is too large")));
+            TsaBuffer response = {palloc(length), length};
+            read_storage_at(state->timestamp_fd, offset, response.data, response.size);
+            HashElement element = {response.data, response.size};
+            int64_t day;
+            if (!hash256(calculated, &element, 1) || memcmp(calculated, stored, sizeof(stored)) ||
+                !tsa_timestamp_day(&response, &day))
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Invalid active segment timestamp")));
+            uint8 imprint[PG_SHA256_DIGEST_LENGTH];
+            if (result.leaves == 0)
+            {
+                if (!hash256(imprint, nullptr, 0)) elog(ERROR, "Cannot hash empty segment");
+            }
+            else
+            {
+                if (day < result.day || (result.anchors && day != result.day + 1))
+                    ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Daily segment anchor sequence has a missing or repeated UTC day")));
+                daily_anchor_imprint(state, segment, day, result.start, record_start,
+                                     offset, result.previous, imprint);
+            }
+            if (!verifyRFC3161(&response, imprint, ca_file))
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Daily segment timestamp does not match its covered data")));
+            pfree(response.data);
+            result.timestamp_end = offset + length;
+            result.day = day;
+            memcpy(result.previous, calculated, sizeof(result.previous));
+            if (result.leaves != 0)
+            {
+                result.anchors++;
+                result.start = position + size + sizeof(stored);
+            }
+        }
+        else if (kind == TABLE_RECORD_ROW)
+        {
+            hash_storage_range(state->data_fd, position, size, calculated);
+            if (memcmp(calculated, stored, sizeof(stored)))
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Active segment row hash mismatch")));
+        }
+        else if (kind == TABLE_RECORD_ENCRYPTED_ROW)
+        {
+            SerializedRowBuffer row = read_verified_archive_row(state->data_fd, position, size, stored, state->table_hash);
+            pfree(row.data);
+        }
+        else
+            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Invalid active segment record type")));
+        position += size + sizeof(stored);
+        if (++result.leaves >= TABLE_SEGMENT_LEAF_LIMIT)
+            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Active segment has too many leaves")));
+    }
+    if (!result.leaves || result.timestamp_end != timestamp_size)
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Active segment timestamp archive has an unexpected tail")));
+    return result;
+}
+
+static void open_anchor_inputs(TableRecordState *state, const TableStorageMeta *meta, bool write)
+{
+    segment_file_path(state->data_path, state, NAME_DIR_DATA, meta->data_file_id);
+    segment_file_path(state->timestamp_path, state, NAME_DIR_TIMESTAMP, meta->timestamp_file_id);
+    if (state->data_fd < 0) state->data_fd = open(state->data_path, (write ? O_RDWR : O_RDONLY) | O_NOFOLLOW);
+    if (state->timestamp_fd < 0) state->timestamp_fd = open(state->timestamp_path, (write ? O_RDWR : O_RDONLY) | O_NOFOLLOW);
+    struct stat data, timestamps;
+    if (state->data_fd < 0 || state->timestamp_fd < 0 ||
+        fstat(state->data_fd, &data) || fstat(state->timestamp_fd, &timestamps))
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Cannot read active segment anchor inputs: %m")));
+    if (!S_ISREG(data.st_mode) || !S_ISREG(timestamps.st_mode) ||
+        data.st_size != meta->data_size || timestamps.st_size != meta->timestamp_size)
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Active segment anchor inputs differ from metadata")));
+}
+
+static void check_anchor_day(const SegmentAnchors *anchors, int64_t today)
+{
+    if (anchors->day > today || today - anchors->day > 1)
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Active segment has a missing daily checkpoint or a future timestamp")));
+}
+
+bool verify_open_table_segment(const uint8_t *table_hash, const char *ca_file, uint64 *checked)
+{
+    TableRecordState *state = new_record_state(table_hash);
+    bool volatile complete = false;
+    *checked = 0;
+    PG_TRY();
+    {
+        state->rotation_lock_fd = audit_try_lock(state->directory, NAME_FILE_ROTATION_LOCK);
+        if (state->rotation_lock_fd >= 0)
+        {
+            state->lock_fd = audit_try_lock(state->directory, nullptr);
+            if (state->lock_fd >= 0)
+            {
+                TableStorageMeta meta = {0};
+                if (read_storage_meta(state, &meta))
+                {
+                    open_anchor_inputs(state, &meta, false);
+                    SegmentAnchors anchors = verify_segment_anchors(state, meta.data_file_id,
+                        meta.data_size, meta.timestamp_size, ca_file);
+                    if (anchors.leaves != meta.leaf_count)
+                        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Active anchor leaf count differs from metadata")));
+                    check_anchor_day(&anchors, imex_anchor_day());
+                    *checked = anchors.anchors;
+                }
+                complete = true;
+            }
+        }
+    }
+    PG_FINALLY(); {close_record_state(state);}
+    PG_END_TRY();
+    return complete;
+}
+
+bool anchor_open_table_segment(const uint8_t *table_hash, const char *ca_file, bool bootstrap, uint64 *checked)
+{
+    for (;;)
+    {
+        CHECK_FOR_INTERRUPTS();
+        TableRecordState *state = new_record_state(table_hash);
+        bool volatile rotate = false;
+        *checked = 0;
+        PG_TRY();
+        {
+            state->rotation_lock_fd = lock_named_table_file(state, NAME_FILE_ROTATION_LOCK);
+            lock_table_storage(state, LOCK_EX);
+            TableStorageMeta meta = {0};
+            if (!read_storage_meta(state, &meta)) open_segment(state, &meta, 1, 1);
+            open_anchor_inputs(state, &meta, true);
+            SegmentAnchors anchors = verify_segment_anchors(state, meta.data_file_id,
+                meta.data_size, meta.timestamp_size, ca_file);
+            if (anchors.leaves != meta.leaf_count)
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Active anchor leaf count differs from metadata")));
+            int64_t today = imex_anchor_day();
+            if (!bootstrap || anchors.anchors) check_anchor_day(&anchors, today);
+            if (anchors.day > today)
+                ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Active segment timestamp is in the future")));
+            if (anchors.anchors && anchors.day == today)
+                *checked = anchors.anchors;
+            else if (segment_leaf_limit_reached(&meta))
+                rotate = true;
+            else
+            {
+                uint8 imprint[PG_SHA256_DIGEST_LENGTH], digest[PG_SHA256_DIGEST_LENGTH];
+                daily_anchor_imprint(state, meta.data_file_id, today, anchors.start,
+                    meta.data_size, meta.timestamp_size, anchors.previous, imprint);
+                state->response = requestRFC3161(imprint);
+                int64_t signed_day;
+                if (!verifyRFC3161(&state->response, imprint, ca_file) ||
+                    !tsa_timestamp_day(&state->response, &signed_day) || signed_day != today)
+                    ereport(ERROR, (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION), errmsg("Cannot obtain a trusted daily timestamp for the current UTC day")));
+                HashElement element = {state->response.data, state->response.size};
+                if (!hash256(digest, &element, 1)) elog(ERROR, "Cannot hash daily timestamp");
+                if (meta.data_size > INT64_MAX - 45 || state->response.size > INT64_MAX - meta.timestamp_size)
+                    ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Daily segment anchor is too large")));
+                state->previous_data_size = meta.data_size;
+                state->previous_timestamp_size = meta.timestamp_size;
+                state->meta_replaced = false;
+                state->data_write_started = true;
+                if (lseek(state->data_fd, 0, SEEK_END) < 0 || lseek(state->timestamp_fd, 0, SEEK_END) < 0)
+                    ereport(ERROR, (errcode_for_file_access(), errmsg("Cannot append daily timestamp: %m")));
+                write_exact(state->timestamp_fd, state->response.data, state->response.size);
+                write_segment_record(state->data_fd, TABLE_RECORD_TIMESTAMP, &meta.timestamp_size,
+                                     sizeof(meta.timestamp_size), digest);
+                if (fsync(state->timestamp_fd) || fsync(state->data_fd))
+                    ereport(ERROR, (errcode_for_file_access(), errmsg("Cannot flush daily timestamp: %m")));
+                meta.data_size += 45;
+                meta.timestamp_size += state->response.size;
+                meta.leaf_count++;
+                publish_storage_meta(state, &meta);
+                state->data_write_started = false;
+                *checked = anchors.anchors + 1;
+            }
+        }
+        PG_CATCH();
+        {
+            if (!state->meta_replaced)
+            {
+                if (state->data_write_started)
+                {
+                    bool data_clean = ftruncate(state->data_fd, state->previous_data_size) == 0 && fsync(state->data_fd) == 0;
+                    bool timestamp_clean = ftruncate(state->timestamp_fd, state->previous_timestamp_size) == 0 && fsync(state->timestamp_fd) == 0;
+                    if (!data_clean || !timestamp_clean)
+                        ereport(WARNING, (errmsg("Cannot remove incomplete daily anchor: %m")));
+                }
+                if (state->new_data_file) unlink(state->data_path);
+                if (state->new_timestamp_file) unlink(state->timestamp_path);
+                unlink(state->temporary_path);
+            }
+            close_record_state(state);
+            PG_RE_THROW();
+        }
+        PG_END_TRY();
+        close_record_state(state);
+        if (!rotate) return true;
+        close_table_segment_internal(table_hash, bootstrap);
+        finalize_table_segments_internal(table_hash, ca_file, bootstrap);
+    }
+}
+
+static MerkleTree calculate_closed_segment_tree(TableRecordState *state, const TableSegmentJob *job, const char *ca_file)
+{
+    SegmentAnchors anchors = verify_segment_anchors(state, job->data_file_id,
+        job->data_size, job->timestamp_size, ca_file);
+    if (anchors.leaves != job->leaf_count)
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Closed anchor leaf count differs from its job")));
     const uint64 end = job->data_size + 1 + sizeof(uint32) + 2 * sizeof(uint64) + PG_SHA256_DIGEST_LENGTH;
     uint8_t *leaves = palloc((Size)TABLE_SEGMENT_LEAF_LIMIT * PG_SHA256_DIGEST_LENGTH);
     uint64 position = 0;
@@ -1399,9 +1674,9 @@ static MerkleTree calculate_closed_segment_tree(TableRecordState *state, const T
     return tree;
 }
 
-static void build_closed_segment_tree(TableRecordState *state, TableSegmentJob *job)
+static void build_closed_segment_tree(TableRecordState *state, TableSegmentJob *job, const char *ca_file)
 {
-    MerkleTree tree = calculate_closed_segment_tree(state, job);
+    MerkleTree tree = calculate_closed_segment_tree(state, job, ca_file);
     char path[MAXPGPATH];
     segment_file_path(path, state, NAME_DIR_TREE, job->data_file_id);
     int length = snprintf(state->temporary_path, sizeof(state->temporary_path), "%s.tmp", path);
@@ -1483,7 +1758,7 @@ static bool sparse_root_is_anchored(const uint8_t *table_hash, const uint8_t *ro
     return anchored;
 }
 
-void finalize_table_segments(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH], const char *ca_file)
+static void finalize_table_segments_internal(const uint8_t *table_hash, const char *ca_file, bool bootstrap)
 {
     TableRecordState *state = new_record_state(table_hash);
     PG_TRY();
@@ -1501,8 +1776,8 @@ void finalize_table_segments(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH], 
                     ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Missing closing job for segment %llu", (unsigned long long)segment_id)));
                 if (job.stage == TABLE_SEGMENT_FINALIZED)
                     continue;
-                seal_table_segment(state, table_hash, &job, ca_file);
-                build_closed_segment_tree(state, &job);
+                seal_table_segment(state, table_hash, &job, ca_file, bootstrap);
+                build_closed_segment_tree(state, &job, ca_file);
                 close_storage_fd(&state->data_fd);
                 close_storage_fd(&state->timestamp_fd);
                 if (!sparse_root_is_anchored(table_hash, job.merkle_root, ca_file))
@@ -1521,6 +1796,11 @@ void finalize_table_segments(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH], 
     }
     PG_END_TRY();
     close_record_state(state);
+}
+
+void finalize_table_segments(const uint8_t table_hash[PG_SHA256_DIGEST_LENGTH], const char *ca_file)
+{
+    finalize_table_segments_internal(table_hash, ca_file, false);
 }
 
 static void insert_job_path(TableRecordState *state, const TableInsertJob *job)
@@ -2017,7 +2297,7 @@ bool verify_closed_table_trees(const uint8_t *table_hash, const char *ca_file, u
                     read_storage_at(state->data_fd, job.data_size + 5, closing, sizeof(closing));
                     if (closing[0] != job.closing_offset || closing[1] != job.closing_size)
                         ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Closing timestamp reference mismatch")));
-                    MerkleTree tree = calculate_closed_segment_tree(state, &job);
+                    MerkleTree tree = calculate_closed_segment_tree(state, &job, ca_file);
                     char path[MAXPGPATH];
                     segment_file_path(path, state, NAME_DIR_TREE, id);
                     state->meta_fd = audit_open(path);
@@ -2160,42 +2440,5 @@ bool verify_table_recovery_source(const uint8_t *table_hash, const TableArchiveV
         !verify_sparse_table_tree(table_hash, ca_file, &checked))
         return false;
     scan_table_archive(view, verify_recovery_row, (void *)table_hash);
-    if (!view->segment_count) return true;
-    TableRecordState *state = new_record_state(table_hash);
-    PG_TRY();
-    {
-        segment_file_path(state->data_path, state, NAME_DIR_DATA, view->segment_count);
-        segment_file_path(state->timestamp_path, state, NAME_DIR_TIMESTAMP, view->segment_count);
-        state->data_fd = audit_open(state->data_path);
-        state->timestamp_fd = audit_open(state->timestamp_path);
-        struct stat info;
-        if (fstat(state->timestamp_fd, &info))
-            ereport(ERROR, (errcode_for_file_access(), errmsg("Cannot inspect recovery timestamp: %m")));
-        uint8 kind, stored[PG_SHA256_DIGEST_LENGTH], calculated[PG_SHA256_DIGEST_LENGTH];
-        uint32 size;
-        uint64 offset;
-        read_storage_at(state->data_fd, 0, &kind, 1);
-        read_storage_at(state->data_fd, 1, &size, 4);
-        if (kind != TABLE_RECORD_TIMESTAMP || size != sizeof(offset))
-            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Invalid recovery segment opening frame")));
-        read_storage_at(state->data_fd, 5, &offset, sizeof(offset));
-        read_storage_at(state->data_fd, 5 + sizeof(offset), stored, sizeof(stored));
-        uint64 length = timestamp_der_size(state->timestamp_fd, offset, info.st_size);
-        if (length > MaxAllocSize)
-            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Recovery timestamp is too large")));
-        TsaBuffer response = {palloc(length), length};
-        read_storage_at(state->timestamp_fd, offset, response.data, response.size);
-        HashElement element = {response.data, response.size};
-        uint8 empty[PG_SHA256_DIGEST_LENGTH];
-        if (!hash256(calculated, &element, 1) || memcmp(stored, calculated, sizeof(stored)) ||
-            !hash256(empty, nullptr, 0) || !verifyRFC3161(&response, empty, ca_file))
-            ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), errmsg("Invalid recovery segment opening timestamp")));
-        pfree(response.data);
-    }
-    PG_FINALLY();
-    {
-        close_record_state(state);
-    }
-    PG_END_TRY();
-    return true;
+    return verify_open_table_segment(table_hash, ca_file, &checked);
 }

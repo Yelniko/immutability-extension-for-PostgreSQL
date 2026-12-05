@@ -202,9 +202,19 @@ text *imex_initialize_recovery_key()
             char *base64 = palloc(4*((anchor.response.size+2)/3)+1);
             int encoded = EVP_EncodeBlock((uint8 *)base64, anchor.response.data, anchor.response.size);
             if (encoded <= 0) elog(ERROR, "Cannot encode initial TSA response");
-            Size size = strlen(IMEX_BUNDLE_BEGIN)+1+private_size+encoded+1+strlen(IMEX_BUNDLE_END)+1;
+            Size lines = (encoded+63)/64;
+            char *wrapped = palloc(encoded+lines+1), *position = wrapped;
+            for (int offset = 0; offset < encoded; offset += 64)
+            {
+                int width = Min(64, encoded-offset);
+                memcpy(position, base64+offset, width); position += width;
+                *position++ = '\n';
+            }
+            *position = 0;
+            Size size = strlen(IMEX_BUNDLE_BEGIN)+1+private_size+encoded+lines+strlen(IMEX_BUNDLE_END)+1;
             result = palloc(VARHDRSZ+size+1); SET_VARSIZE(result, VARHDRSZ+size);
-            snprintf(VARDATA(result), size+1, "%s\n%.*s%s\n%s\n", IMEX_BUNDLE_BEGIN, (int)private_size, private_data, base64, IMEX_BUNDLE_END);
+            snprintf(VARDATA(result), size+1, "%s\n%.*s%s%s\n", IMEX_BUNDLE_BEGIN, (int)private_size, private_data, wrapped, IMEX_BUNDLE_END);
+            pfree(wrapped); pfree(base64);
             imex_cleanse_text(result);
             write_public_file(path, public_data, public_size); state->published = true;
             uint8 digest[32]; HashElement element = {public_data,public_size};
